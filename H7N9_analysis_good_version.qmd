@@ -78,9 +78,11 @@ metadata$Group <- paste(metadata$Virus, metadata$Timepoint, sep = "_")
 if (interactive()) View(metadata)
 ```
 
-# EDA
+# Exploratory Data Analysis
 
 ## Boxplots
+
+--\> Normalization control
 
 ```{r}
 # Log2 du dataset
@@ -104,6 +106,8 @@ boxplot(data_log,
 
 ## PCA
 
+--\> Relationship between sample (replicates clustering, conditions separating)
+
 ```{r}
 # Calculate principal components
 pca_res <- prcomp(t(data_log), scale. = FALSE)
@@ -120,7 +124,7 @@ fviz_pca_ind(pca_res,
   theme(legend.position = "right")
 ```
 
-## Viral trajectories
+## Viral transcriptomic trajectories
 
 ```{r}
 # Extract coordinates and merge with metadata
@@ -168,6 +172,8 @@ IFNB1 ?
 
 ## Validating mock as control
 
+--\> mock control
+
 ```{r}
 # Isolate mock samples from the normalized log2 data
 mock_cols <- grep("mock", colnames(data_log), value = TRUE)
@@ -188,7 +194,7 @@ corrplot(mock_cor,
 
 Mock samples present stable transcriptomic profiles. Good control.
 
-# DEGs
+# Differential Expression Genes
 
 ## T-Test Function
 
@@ -232,6 +238,8 @@ run_deg_analysis <- function(data_matrix, target_virus, timepoint = "24h") {
 
 ## Run T-Tests for each virus
 
+--\> checks whether the means of virus vs mock differ by more than you would expect from chance alone. Function to calculate Fold Change and P-value for a specific virus vs Mock at a given timepoint—\> given how variable the data are.
+
 ```{r}
 # Run the analysis for each virus vs Mock at 24h
 deg_H7N9 <- run_deg_analysis(data_log, "H7N9")
@@ -244,6 +252,8 @@ head(deg_H7N9[order(deg_H7N9$padj), ])
 ```
 
 ## Significant dysregulated genes
+
+--\> Count how many DEGs each virus triggered at 24h, up or downregulated by more than double or half.
 
 ```{r}
 # Count how many DEGs each virus triggered at 24h, up or downregulated by more than double or half
@@ -259,6 +269,8 @@ cat("Significant DEGs at 24h:\n",
 ```
 
 ## Venn Diagrams for DEGs
+
+--\> how much those lists (DEGs) overlap : which genes are shared between viruses and which are specific to one.
 
 ```{r}
 # Extract significant upregulated and downregulated genes
@@ -394,7 +406,7 @@ n_top <- 1000   # Maximum number of genes displayed (the most variable ones) for
 ```
 
 ```{r}
-# --- 1. Heatmap of samples, one time point at a time -------------------------
+#1. Heatmap of samples, one time point at a time 
 # Rows = DEG (detected in at least one virus at this time point), columns = samples from this time point (including mock)
 # Values = z-score per gene: (expression - mean for the gene) / standard deviation
 #   -> we compare the PROFILES of the genes across samples, not their absolute levels
@@ -404,7 +416,7 @@ for (t in times) {
   mat <- logexpr[genes_t, samp_t]
   mat <- mat[apply(mat, 1, var) > 0, ]                       # removes constant genes
   mat <- mat[head(order(apply(mat, 1, var), decreasing = TRUE), n_top), ]
-  z   <- t(scale(t(mat)))                                    # z-score BY GENE (per row)
+  z   <- t(scale(t(mat)))                                    # z-score by gene (per row)
   
   # Gene direction = sign of its average log2FC across the 4 viruses at this time point
   #   average > 0 -> UP (upregulated by infection), average < 0 -> DOWN
@@ -440,7 +452,7 @@ for (t in times) {
 ```
 
 ```{r}
-# --- 2. Heatmap of log2FC values for the 16 comparisons --------------------------------
+# 2. Heatmap of log2FC values for the 16 comparisons
 # Rows = DEGs in at least one comparison; columns = virus_time
 # Values = log2FC vs mock (no z-score: the sign and magnitude are meaningful)
 lfc <- sapply(res, function(d) d$log2FC)
@@ -462,7 +474,7 @@ save_ph(ph_lfc, "figures/07_heatmap_log2FC_all.png", width = 9, height = 9)
 ```
 
 ```{r}
-# --- 3. Correlation between the 16 signatures -----------------------------------
+# 3. Correlation between the 16 signatures 
 # Pearson's correlation of log2FC values (across all DEGs)
 # Close to 1 = both viruses modulate the same genes in the same direction
 cor_lfc <- cor(lfc[all_deg, ], method = "pearson")
@@ -627,19 +639,27 @@ for (v in viruses) {
 # Kinetics of key genes
 
 ```{r}
+# t-test (run_deg_analysis) for H7N9 and H3N2 vs mock at each of the 4 time points
+# (only these 2 viruses are needed for the selection)
+tp <- c("03h", "07h", "12h", "24h")
+deg_all <- list()
+for (v in c("H7N9", "H3N2")) for (t in tp) {
+  deg_all[[paste(v, t, sep = "_")]] <- run_deg_analysis(data_log, v, timepoint = t)
+}
+
 # Matrice log2FC : gènes x (virus_temps)
-lfc <- sapply(deg_all, function(d) setNames(d$logFC, d$Gene))
+lfc_kin <- sapply(deg_all, function(d) setNames(d$logFC, d$Gene))
 
 # Gènes significatifs (padj < 0.05 et |log2FC| > 1) chez H7N9 à au moins un temps
-sig_H7N9 <- unique(unlist(lapply(c("H7N9_03h", "H7N9_07h", "H7N9_12h", "H7N9_24h"), function(n) {
+sig_H7N9 <- unique(unlist(lapply(paste0("H7N9_", tp), function(n) {
   d <- deg_all[[n]]
   d$Gene[which(d$padj < 0.05 & abs(d$logFC) > 1)]
 })))
+length(sig_H7N9)
 
 # Différence de cinétique H7N9 vs H3N2 (somme des écarts sur les 4 temps)
-tp <- c("03h", "07h", "12h", "24h")
-diff_kin <- rowSums(abs(lfc[sig_H7N9, paste0("H7N9_", tp)] -
-                          lfc[sig_H7N9, paste0("H3N2_", tp)]))
+diff_kin <- rowSums(abs(lfc_kin[sig_H7N9, paste0("H7N9_", tp)] -
+                          lfc_kin[sig_H7N9, paste0("H3N2_", tp)]))
 
 # Retirer les transcrits non annotés et garder le top 15
 diff_kin <- diff_kin[!grepl("^(LOC|XLOC)", names(diff_kin))]
@@ -654,67 +674,85 @@ panel[!panel %in% rownames(data_log)]   # gènes absents
 ```
 
 ```{r}
-setEnrichrSite("Enrichr")
-dbs <- c("GO_Biological_Process_2023", "Reactome_2022", "KEGG_2021_Human")
-run_enrich <- function(genes, nom) {
-  if (length(genes) < 5) { cat("Trop peu de gènes pour", nom, "\n"); return(NULL) }
-  enr <- enrichr(genes, dbs)
-  for (db in dbs) write.csv(enr[[db]], paste0("results/enrichR_", nom, "_", db, ".csv"),
-                            row.names = FALSE)
-  p <- plotEnrich(enr[["GO_Biological_Process_2023"]], showTerms = 20,
-                  numChar = 50, y = "Count", orderBy = "P.value") +
-    labs(title = paste("GO BP -", nom))
-  print(p)
-  ggsave(paste0("figures/09_enrichR_", nom, ".png"), p, width = 9, height = 7)
-  enr
+# The objects required by the enrichR block
+times   <- c("03h", "07h", "12h", "24h")
+viruses <- c("H7N9", "H7N7", "H3N2", "VN1203")
+
+# DEG for each virus at each time point (vs mock): p < 0.05 and |log2FC| > 1
+deg <- list()
+for (v in viruses) for (t in times) {
+  x <- as.matrix(data_log[, metadata$Virus == v      & metadata$Timepoint == t])
+  y <- as.matrix(data_log[, metadata$Virus == "mock" & metadata$Timepoint == t])
+  n1 <- ncol(x); n2 <- ncol(y)
+  sp <- ((n1 - 1) * apply(x, 1, var) + (n2 - 1) * apply(y, 1, var)) / (n1 + n2 - 2)
+  fc <- rowMeans(x) - rowMeans(y)
+  p  <- 2 * pt(-abs(fc / sqrt(sp * (1 / n1 + 1 / n2))), df = n1 + n2 - 2)
+  deg[[paste(v, t, sep = "_")]] <- rownames(data_log)[which(p < 0.05 & abs(fc) > 1)]
 }
 
-enr_H7N9  <- run_enrich(deg[[paste("H7N9", t_max, sep = "_")]], paste0("H7N9_", t_max))
-enr_spec  <- run_enrich(spec_H7N9, "specifiques_H7N9")
-enr_comm  <- run_enrich(communs,   "communs")
+# t_max = the time at which H7N9 has the highest DEG
+n_h7n9 <- sapply(times, function(t) length(deg[[paste("H7N9", t, sep = "_")]]))
+n_h7n9
+t_max <- times[which.max(n_h7n9)]
+t_max
 
-# Pour Reactome (site web) et STRING (string-db.org) : copier-coller les listes
-# de results/genes_specifiques_H7N9.csv et results/genes_communs.csv
+# At t_max: genes specific to H7N9 and genes common to all four viruses
+deg_t     <- lapply(setNames(viruses, viruses), function(v) deg[[paste(v, t_max, sep = "_")]])
+spec_H7N9 <- setdiff(deg_t$H7N9, unlist(deg_t[c("H7N7", "H3N2", "VN1203")]))   # DEG only in H7N9
+communs   <- Reduce(intersect, deg_t)                                          # DEG in the four viruses
+
+dir.create("results", showWarnings = FALSE)
+dir.create("figures", showWarnings = FALSE)
 
 
 ```
 
 ```{r}
-genes_cles <- intersect(c("IFNB1", "GBP7", "IL28B", "CXCL9", "C17", "IL29",
-                          "IL28A", "CCL5", "IL6", "TNF", "IFIT1B", "SLC15A3","PPBP" ), rownames(expr))
-if (length(genes_cles) > 0) {
-  kin <- do.call(rbind, lapply(names(res), function(nm) {
-    d <- res[[nm]]
-    data.frame(gene   = genes_cles,
-               log2FC = d$log2FC[match(genes_cles, d$gene)],
-               virus  = strsplit(nm, "_")[[1]][1],
-               time   = strsplit(nm, "_")[[1]][2])
-  }))
-  p_kin <- ggplot(kin, aes(time, log2FC, color = virus, group = virus)) +
-    geom_hline(yintercept = 0, linetype = "dashed", color = "grey50") +
-    geom_line(linewidth = 0.5) + geom_point(size = 1) +
-    scale_color_manual(values = c("H3N2" = "#377EB8", "H7N7" = "#FF7F00",
-                                  "H7N9" = "#984EA3", "VN1203" = "#4DAF4A")) +
-    facet_wrap(~ gene, scales = "free_y") +
-    theme_bw() +
-    labs(title = "Kinetics of key genes (log2FC vs mock)",
-         x = "Time post-infection", y = "log2 Fold Change vs mock")
-  
-  print(p_kin)
-  ggsave("figures/10_cinetique_genes_cles.png", p_kin, width = 10, height = 20)
-} else {
-  cat("Gènes clés non trouvés : les noms de lignes ne sont peut-être pas des symboles\n")
-}
+#| fig-width: 12
+#| fig-height: 14
 
-cat("\nTerminé ! Figures dans figures/, tableaux dans results/\n")
+genes_cles <- intersect(c("IFNB1", "GBP7", "IL28B", "CXCL9", "IL29",
+                          "IL28A", "CCL5", "IL6", "TNF", "IFIT1B", "SLC15A3", "PPBP"),
+                        rownames(data_log))
 
+# log2FC of EACH replicate = expression - mean of the mocks at the same time
+mock_k <- metadata$Virus == "mock"
+kin <- do.call(rbind, lapply(genes_cles, function(g) {
+  y <- as.numeric(data_log[g, ])
+  mock_mean <- tapply(y[mock_k], metadata$Timepoint[mock_k], mean)
+  data.frame(gene   = g,
+             virus  = metadata$Virus[!mock_k],
+             time   = metadata$Timepoint[!mock_k],
+             log2FC = y[!mock_k] - mock_mean[metadata$Timepoint[!mock_k]])
+}))
+kin$time <- factor(kin$time, levels = c("03h", "07h", "12h", "24h"))
 
+# Mean and standard deviation (SD) of the replicates for each virus x time
+kin_mean <- do.call(data.frame, aggregate(log2FC ~ gene + virus + time, data = kin,
+                    FUN = function(x) c(m = mean(x), sd = sd(x))))
 
+p_kin <- ggplot(kin_mean, aes(time, log2FC.m, color = virus, group = virus)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey50") +
+  geom_errorbar(aes(ymin = log2FC.m - log2FC.sd, ymax = log2FC.m + log2FC.sd),
+                width = 0.2, linewidth = 0.6) +
+  geom_line(linewidth = 0.8) + geom_point(size = 2) +
+  scale_color_manual(values = c("H3N2" = "#377EB8", "H7N7" = "#FF7F00",
+                                "H7N9" = "#984EA3", "VN1203" = "#4DAF4A")) +
+  facet_wrap(~ gene, ncol = 3, scales = "free_y") +
+  theme_bw(base_size = 16) +
+  theme(strip.text = element_text(size = 14, face = "bold"),
+        legend.position = "top", legend.title = element_blank()) +
+  labs(title = "Kinetics of key genes (log2FC vs mock)",
+       subtitle = "Mean ± SD of the replicates (n = 3-4 per virus and time point)",
+       x = "Time post-infection", y = "log2 Fold Change vs mock")
+
+print(p_kin)
+ggsave("figures/10_cinetique_genes_cles.png", p_kin, width = 12, height = 14, dpi = 300)
 ```
 
 ### ANOVA test
 
-For each key gene and each time point, H7N9 was compared to each of the three other viruses: one-way ANOVA (factor = virus) on the per-replicate log2FC vs mock, followed by a Dunnett post-hoc test (each virus vs H7N9). ANOVA p-values were BH-adjusted for the 48 tests (12 genes x 4 time points). A gene is considered **H7N9-specific** at a given time when the three Dunnett comparisons are all significant (adjusted p \< 0.05) and in the same direction. This criterion is strict: when a star is shown, the difference is solid.
+For each key gene and each time point, H7N9 was compared to each of the three other viruses: one-way ANOVA (factor = virus) on the per-replicate log2FC vs mock, followed by a Dunnett post-hoc test (each virus vs H7N9). ANOVA p-values were BH-adjusted for the 48 tests (12 genes x 4 time points). A gene is considered H7N9-specific at a given time when the three Dunnett comparisons are all significant (adjusted p \< 0.05) and in the same direction. This criterion is strict: when a star is shown, the difference is solid.
 
 ```{r}
 library(ggplot2)
@@ -835,7 +873,7 @@ p_time <- ggplot(kin_sum, aes(time, lfc.m, color = virus, group = virus)) +
   theme_bw(base_size = 19) +
   theme(strip.text = element_text(size = 16, face = "bold"),
         legend.position = "top", legend.title = element_blank()) +
-  labs(title = "Kinetics of key genes - H7N9 vs each other virus",
+  labs(title = "Kinetics of inflammatory and viral replication genes - H7N9 vs each other virus",
        subtitle = paste0("Mean ± SEM; stars = H7N9 significantly different from each of the 3 other viruses\n",
                          "(one-way ANOVA + Dunnett, worst of 3 p-values): *** p < 0.001, ** p < 0.01, * p < 0.05"),
        x = "Time post-infection", y = "log2FC vs mock")
@@ -843,11 +881,9 @@ print(p_time)
 ggsave("figures/11_cinetique_anova_par_temps.png", p_time, width = 12, height = 14, dpi = 300)
 ```
 
-# H7N9 compared directly to each other virus (24h)
+# H7N9 compared directly to each other virus (24h) - [I*DK if it's usefull for our report*]{.underline}
 
 Up to now, each virus has been compared to the **mock**. Here we test **directly** H7N9 vs each other virus at 24h (same Student t-test, but without the mock): log2FC \> 0 = gene **higher in H7N9**, log2FC \< 0 = gene **lower in H7N9**.
-
-[*IDK if it's usefull for our report*]{.underline}
 
 ```{r}
 # Student t-test between two viruses at the same time point (same formula as de_test)
