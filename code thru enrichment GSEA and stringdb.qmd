@@ -1,0 +1,1717 @@
+---
+title: "H7N9 Human Infection Analysis"
+author: "Emma Komers"
+date: today
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: false
+    code-fold: show
+    code-tools: true
+    embed-resources: true
+    fig-format: png
+    fig-dpi: 150
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+# Overview
+
+This document walks through the full analysis in thirteen parts. Each part is a
+separate section with its own explanation and code chunk(s).
+
+| Part | Content |
+|------|---------|
+| 1 | Load packages |
+| 2 | Load data, set parameters, run safety checks |
+| 3 | Build the sample information table (metadata) |
+| 4 | Log-transform data and quality control (boxplot, PCA) |
+| 5 | Build the limma statistical model |
+| 6 | Define comparisons (contrasts) and find DEGs (t-test or limma) |
+| 7 | **Question 2:** which time point is most dysregulated? |
+| 8 | **Question 1:** is H7N9 similar to or different from other viruses? |
+| 9 | **Question 3:** which Reactome pathways are dysregulated? |
+| 10 | Targeted GSEA of ER, Golgi and lysosome at 24h |
+| 11 | Genome-wide GSEA (all genes, Reactome) at 24h: all viruses vs mock, all viruses vs H7N9 |
+| 12 | Genes **exclusively** changed in H7N9 at 24h + Reactome / EnrichR enrichment, gene-list export |
+| 13 | STRING-db protein-protein interaction analysis of those genes |
+
+::: {.callout-note}
+**Setup:** save this `.qmd` file in the same folder as `Project-H7N9Human.txt`
+(your `projectB` folder). Quarto runs code from the folder the document is in,
+so no `setwd()` is needed, and all plots are saved into that folder too.
+:::
+
+::: {.callout-note collapse="true"}
+## Optional one-off Git / GitHub setup (not part of the analysis)
+
+Run this manually once in the console if you want to link the project to GitHub.
+
+```{r}
+install.packages("usethis")
+library(usethis)
+use_git_config(user.name = "emmakomers", user.email = "emma.komers@gmail.com")
+```
+:::
+
+
+# Part 1: Load packages
+
+All packages are loaded once here. If a package is missing, install it first:
+
+```r
+install.packages(c("ggplot2", "patchwork", "BiocManager", "enrichR"))
+BiocManager::install(c("limma", "clusterProfiler", "org.Hs.eg.db",
+                       "ReactomePA", "enrichplot", "AnnotationDbi", "fgsea", "STRINGdb"))
+```
+
+```{r}
+#| label: part1-packages
+
+library(limma)            # statistics for comparing gene expression between groups
+library(ggplot2)          # making nice plots
+library(patchwork)        # stacking several ggplots into one figure (Part 10)
+library(clusterProfiler)  # enrichment tools (also converts gene ID types)
+library(org.Hs.eg.db)     # database of human genes (used to convert gene names)
+library(AnnotationDbi)    # lets us query org.Hs.eg.db with select()
+library(ReactomePA)       # tests for enrichment of Reactome pathways
+library(enrichplot)       # plots for enrichment results
+library(fgsea)            # fast GSEA, used for the UNWEIGHTED analysis (Part 10)
+library(STRINGdb)         # protein-protein interaction networks from STRING (Part 13)
+library(enrichR)          # EnrichR web service: GO and KEGG enrichment (Part 12)
+```
+
+
+# Part 2: Load data, set parameters, run safety checks
+
+```{r}
+#| label: part2-load-data
+
+# Read the expression table: rows = genes, columns = samples.
+# check.names = FALSE keeps the sample names exactly as written in the file.
+mydata <- read.delim("Project-H7N9Human.txt", check.names = FALSE)
+
+# The viruses and time points in the experiment.
+# They must match the names used in your sample names exactly.
+viruses <- c("H7N9", "H7N7", "H3N2", "VN1203")
+times   <- c("03h", "07h", "12h", "24h")
+
+# Cutoffs that define a "differentially expressed gene" (DEG):
+padj_cutoff  <- 0.05   # adjusted p-value must be BELOW this
+logfc_cutoff <- 1      # |log2 fold change| must be GREATER THAN this (1 = 2-fold)
+
+# --- Log2 transform (used in Part 4) -------------------------------------------
+# A pseudocount is added before taking the log: log2(x + pseudocount). With 1,
+# a raw value of 0 becomes log2(1) = 0 instead of -Inf, and it matches the
+# colleague's analysis, which uses log2(data + 1). Set to 0 for a plain log2(x).
+log_pseudocount <- 1
+
+# --- How DEGs are tested (used in Part 6) -------------------------------------
+#   "ttest" = ordinary per-gene t-test (pooled variance) with Benjamini-Hochberg
+#             adjustment. This matches the analysis this script is being aligned with.
+#   "limma" = limma linear model with an empirical-Bayes moderated t-test.
+# The logFC is identical either way; the p-values (and so the DEG lists) differ.
+deg_method <- "ttest"
+stopifnot(deg_method %in% c("ttest", "limma"))
+
+# --- Shared style for ALL dot plots (Parts 9, 11 and 12) -----------------------
+# Defined once here so every dot plot gets the same anti-overlap settings:
+#   - extra space on both sides of the x-axis, so dots at the edges are not cut off
+#   - pathway names slightly smaller, with a gap between the names and the dots
+#   - extra line spacing, so wrapped names do not touch each other
+#   - space between panels and around the plot, and a taller colour legend
+dotplot_style <- list(
+  scale_x_continuous(expand = expansion(mult = c(0.12, 0.12))),
+  theme(
+    axis.text.y       = element_text(size = 9, lineheight = 0.85, margin = margin(r = 8)),
+    axis.text.x       = element_text(size = 9),
+    axis.title        = element_text(size = 10),
+    plot.title        = element_text(size = 12, face = "bold", margin = margin(b = 10)),
+    plot.margin       = margin(10, 20, 10, 10),
+    panel.spacing     = unit(2, "lines"),
+    legend.key.height = unit(0.9, "cm")
+  )
+)
+
+# SAFETY CHECKS: stopifnot() halts with an error if something is wrong.
+stopifnot(all(sapply(mydata, is.numeric)))      # every column holds numbers
+stopifnot(!anyNA(mydata))                       # no missing values
+stopifnot(all(as.matrix(mydata) + log_pseudocount > 0))  # log2(x + pseudocount) must be defined
+stopifnot(!anyDuplicated(rownames(mydata)))     # each gene name appears only once
+```
+
+
+# Part 3: Create the sample information table (metadata)
+
+R needs to know which virus and time point each sample belongs to. We get this
+from the sample names, which look like `H7N9_24h_1` (virus_time_replicate).
+
+```{r}
+#| label: part3-metadata
+
+# Start a table with one row per sample.
+metadata <- data.frame(sample = colnames(mydata))
+
+# sub() finds a pattern in text and replaces it. Here it cuts out the pieces
+# of each sample name.
+metadata$virus     <- sub("_.*", "", metadata$sample)                    # text before first "_"
+metadata$timepoint <- sub("^[^_]+_([^_]+)_.*$", "\\1", metadata$sample)  # text between the "_"s
+metadata$replicate <- sub("^.*_", "", metadata$sample)                   # text after last "_"
+
+# Ordered factor so plots show 3h, 7h, 12h, 24h in order (not alphabetically).
+metadata$timepoint <- factor(metadata$timepoint, levels = times)
+
+# Number of samples (replicates) for each virus/time combination.
+print(table(metadata$virus, metadata$timepoint))
+
+# More safety checks: all time points recognised, all virus names expected.
+stopifnot(!anyNA(metadata$timepoint))
+stopifnot(all(metadata$virus %in% c("mock", viruses)))
+```
+
+
+# Part 4: Log-transform the data and do quality checks
+
+## Log-transform
+
+Gene expression values are very skewed; log2 makes them more symmetric, which
+the statistics below assume. A pseudocount (`log_pseudocount`, set in Part 2,
+default 1) is added first, so the transform is log2(x + 1) as in the colleague's
+analysis. Only do this if your data are **not** already
+log-transformed.
+
+```{r}
+#| label: part4-log
+
+expression_log <- log2(as.matrix(mydata) + log_pseudocount)   # log2(x + 1) by default
+```
+
+## Boxplot of every sample
+
+All boxes should look roughly similar. A very different box = a possible
+problem sample.
+
+```{r}
+#| label: part4-boxplot
+#| fig-width: 14
+#| fig-height: 6
+
+# Draw the boxplot in the document...
+boxplot(expression_log, las = 2, cex.axis = 0.5,
+        main = "Log2 expression by sample", ylab = "Log2 expression")
+
+# ...and also save the same plot as a PDF file.
+pdf("01_sample_boxplots.pdf", width = 14, height = 6)
+boxplot(expression_log, las = 2, cex.axis = 0.5,
+        main = "Log2 expression by sample", ylab = "Log2 expression")
+invisible(dev.off())
+```
+
+## PCA plot
+
+PCA squeezes thousands of genes into 2 axes (PC1, PC2) so we can see which
+samples are similar. Samples close together behave similarly. Look for odd
+samples that sit far from their replicates before going further.
+
+```{r}
+#| label: part4-pca
+#| fig-width: 8
+#| fig-height: 6
+
+# Genes that never change (zero variation) break the scaling step, so drop them.
+variable_genes <- apply(expression_log, 1, sd) > 0
+
+# prcomp() needs samples as rows, so t() flips (transposes) the table.
+pca <- prcomp(t(expression_log[variable_genes, , drop = FALSE]), scale. = TRUE)
+
+# First two PCA axes next to the sample information.
+pca_plot <- data.frame(PC1 = pca$x[, 1], PC2 = pca$x[, 2], metadata)
+
+# Colour = virus, shape = time point.
+pca_figure <- ggplot(pca_plot, aes(PC1, PC2, color = virus, shape = timepoint)) +
+  geom_point(size = 2.5) +
+  theme_minimal() +
+  labs(title = "PCA of samples")
+
+print(pca_figure)
+ggsave("02_PCA.png", pca_figure, width = 8, height = 6)
+```
+
+
+# Part 5: Build the statistical model (limma)
+
+Idea: treat every virus + time combination (e.g. `H7N9_24h`) as one group,
+then compare groups to each other.
+
+```{r}
+#| label: part5-model
+
+# A "group" label for each sample, e.g. "H7N9_24h" or "mock_03h".
+metadata$group <- factor(paste(metadata$virus, metadata$timepoint, sep = "_"))
+
+# The design matrix tells limma which group each sample belongs to.
+# "~ 0 + group" = one column per group, no intercept.
+design <- model.matrix(~ 0 + group, data = metadata)
+colnames(design) <- sub("^group", "", colnames(design))  # tidy the column names
+
+# Safety check: samples in metadata are in the same order as in the data.
+stopifnot(identical(metadata$sample, colnames(expression_log)))
+
+# Fit a linear model to every gene at once.
+fit <- lmFit(expression_log, design)
+```
+
+
+# Part 6: Define the comparisons (contrasts) and find DEGs
+
+A contrast is a comparison written as `groupA - groupB`. We build two sets:
+
+- **(a)** each virus vs. mock at the *same* time point (what the virus changed)
+- **(b)** H7N9 vs. each other virus at each time point (how H7N9 differs)
+
+## Build the list of comparisons
+
+```{r}
+#| label: part6-contrasts
+
+# Two empty lists to fill in the loops below:
+comparison_formulas <- character(0)  # formulas limma needs, e.g. "H7N9_24h - mock_24h"
+comparison_names    <- character(0)  # friendly names,       e.g. "H7N9_vs_mock_24h"
+
+# (a) Each virus vs. mock.
+for (v in viruses) {
+  for (tp in times) {
+    comparison_formulas <- c(comparison_formulas, paste0(v, "_", tp, " - mock_", tp))
+    comparison_names    <- c(comparison_names,    paste0(v, "_vs_mock_", tp))
+  }
+}
+
+# (b) H7N9 vs. each of the other viruses.
+for (v in c("H7N7", "H3N2", "VN1203")) {
+  for (tp in times) {
+    comparison_formulas <- c(comparison_formulas, paste0("H7N9_", tp, " - ", v, "_", tp))
+    comparison_names    <- c(comparison_names,    paste0("H7N9_vs_", v, "_", tp))
+  }
+}
+```
+
+## Fit the comparisons
+
+eBayes() "borrows strength" across genes, which makes results more reliable
+when there are few replicates.
+
+```{r}
+#| label: part6-fit
+
+contrast_matrix <- makeContrasts(contrasts = comparison_formulas, levels = design)
+colnames(contrast_matrix) <- comparison_names
+fit2 <- contrasts.fit(fit, contrast_matrix)
+fit2 <- eBayes(fit2)
+```
+
+## Collect the results tables
+
+Each table has, for every gene:
+
+- `logFC`: log2 fold change (positive = higher in the FIRST group)
+- `t`: t-statistic (ordinary t-test value when `deg_method = "ttest"`, limma's moderated t when `"limma"`); used to rank genes for GSEA in Part 10
+- `P.Value`: raw p-value
+- `adj.P.Val`: p-value corrected for testing thousands of genes (use this one!)
+
+```{r}
+#| label: part6-results
+
+results <- list()
+for (name in comparison_names) {
+  results[[name]] <- topTable(fit2, coef = name, number = Inf, adjust.method = "BH")
+  results[[name]]$gene <- rownames(results[[name]])   # keep gene names as a column
+}
+```
+
+## DEG method: per-gene t-tests (default) or limma
+
+`deg_method` (set in Part 2) decides how the results tables above are filled:
+
+- **`"limma"`**: keep the limma results made above (moderated t-statistics).
+- **`"ttest"`**: replace them with ordinary per-gene t-tests. For each gene, a
+  two-sample t-test with pooled variance compares the two groups of the
+  comparison, and p-values are adjusted with Benjamini-Hochberg across genes.
+
+`logFC` is the same in both methods (difference of the group means on the log2
+scale). The `t` column is the ordinary t-statistic, which Parts 10 and 11 use to
+rank genes for GSEA.
+
+```{r}
+#| label: part6-ttest
+
+# Function: two-sample t-test (equal variances) for EVERY gene at once.
+# This gives exactly the same numbers as running t.test(a, b, var.equal = TRUE)
+# gene by gene, but is much faster because it works on whole matrices.
+#   expr      : log2 expression matrix (genes x samples)
+#   samples_a : sample names of group 1;  samples_b : sample names of group 2
+ttest_comparison <- function(expr, samples_a, samples_b) {
+
+  A <- expr[, samples_a, drop = FALSE]
+  B <- expr[, samples_b, drop = FALSE]
+  n_a <- ncol(A)
+  n_b <- ncol(B)
+  stopifnot(n_a >= 2, n_b >= 2)          # a t-test needs 2+ replicates per group
+
+  mean_a <- rowMeans(A)                  # mean expression of each gene, group 1
+  mean_b <- rowMeans(B)                  # ... and group 2
+
+  # Sample variance of each gene within each group.
+  var_a <- rowSums((A - mean_a)^2) / (n_a - 1)
+  var_b <- rowSums((B - mean_b)^2) / (n_b - 1)
+
+  # Pooled variance, standard error, t-statistic and two-sided p-value.
+  df         <- n_a + n_b - 2
+  pooled_var <- ((n_a - 1) * var_a + (n_b - 1) * var_b) / df
+  se         <- sqrt(pooled_var * (1 / n_a + 1 / n_b))
+  t_stat     <- (mean_a - mean_b) / se
+  p_val      <- 2 * pt(-abs(t_stat), df = df)
+
+  # Genes with (almost) no variation cannot be tested. t.test() stops with an
+  # error for them, and the original analysis returned NA, so we do the same.
+  untestable <- !is.finite(t_stat) |
+                se < 10 * .Machine$double.eps * pmax(abs(mean_a), abs(mean_b))
+  t_stat[untestable] <- NA
+  p_val[untestable]  <- NA
+
+  # Same column names as limma's topTable(), so the rest of the script works
+  # with either method. logFC = mean(group 1) - mean(group 2) on the log2 scale.
+  out <- data.frame(
+    logFC     = mean_a - mean_b,
+    t         = t_stat,
+    P.Value   = p_val,
+    adj.P.Val = p.adjust(p_val, method = "BH"),   # NAs are ignored by p.adjust
+    gene      = rownames(expr),
+    stringsAsFactors = FALSE
+  )
+  rownames(out) <- out$gene
+  out[order(out$P.Value), ]
+}
+
+# Replace the limma tables by the t-test tables for every comparison.
+if (deg_method == "ttest") {
+
+  for (i in seq_along(comparison_names)) {
+    # "H7N9_24h - mock_24h" -> c("H7N9_24h", "mock_24h")
+    groups <- strsplit(comparison_formulas[i], " - ", fixed = TRUE)[[1]]
+    stopifnot(all(groups %in% levels(metadata$group)))
+
+    results[[comparison_names[i]]] <- ttest_comparison(
+      expression_log,
+      metadata$sample[metadata$group == groups[1]],
+      metadata$sample[metadata$group == groups[2]]
+    )
+  }
+
+  # VALIDATION: compare our fast version with R's own t.test() on 20 genes
+  # spread over the p-value ranking. Stops with an error if they ever differ.
+  check_res   <- results[["H7N9_vs_mock_24h"]]
+  valid_genes <- rownames(check_res)[!is.na(check_res$P.Value)]
+  check_genes <- valid_genes[round(seq(1, length(valid_genes), length.out = 20))]
+  h7n9_samples <- metadata$sample[metadata$group == "H7N9_24h"]
+  mock_samples <- metadata$sample[metadata$group == "mock_24h"]
+
+  p_reference <- sapply(check_genes, function(g) {
+    t.test(expression_log[g, h7n9_samples], expression_log[g, mock_samples],
+           var.equal = TRUE)$p.value
+  })
+  stopifnot(isTRUE(all.equal(unname(p_reference),
+                             unname(check_res[check_genes, "P.Value"]))))
+  cat("t-test check passed: 20 genes match t.test(var.equal = TRUE).\n")
+}
+
+cat("DEG method used:", deg_method, "\n")
+```
+
+## Count the DEGs
+
+```{r}
+#| label: part6-summary
+
+summary_table <- data.frame(comparison = comparison_names,
+                            total_DEGs = 0, upregulated = 0, downregulated = 0)
+
+for (i in seq_along(comparison_names)) {
+  x <- results[[comparison_names[i]]]
+  # TRUE/FALSE for each gene: significant AND big enough change?
+  up   <- x$adj.P.Val < padj_cutoff & x$logFC >  logfc_cutoff
+  down <- x$adj.P.Val < padj_cutoff & x$logFC < -logfc_cutoff
+  # sum() of TRUE/FALSE counts the TRUEs; na.rm = TRUE ignores missing values.
+  summary_table$upregulated[i]   <- sum(up, na.rm = TRUE)
+  summary_table$downregulated[i] <- sum(down, na.rm = TRUE)
+  summary_table$total_DEGs[i]    <- sum(up | down, na.rm = TRUE)
+}
+
+knitr::kable(summary_table, caption = "DEG counts for every comparison")
+```
+
+
+# Part 7: Question 2 - at which time point is the response most dysregulated?
+
+Approach: count DEGs (virus vs. mock) at each time point. The time point with
+the most DEGs is the most dysregulated by this measure.
+
+```{r}
+#| label: part7-deg-counts
+#| fig-width: 8
+#| fig-height: 5
+
+# Keep only the "virus vs mock" rows of the summary table.
+mock_summary <- summary_table[grepl("_vs_mock_", summary_table$comparison), ]
+
+# Split the comparison name back into virus and time point for plotting.
+mock_summary$virus     <- sub("_vs_mock_.*", "", mock_summary$comparison)
+mock_summary$timepoint <- sub(".*_vs_mock_", "", mock_summary$comparison)
+mock_summary$timepoint <- factor(mock_summary$timepoint, levels = times)
+
+# Line plot: one line per virus, number of DEGs over time.
+plot_counts <- ggplot(mock_summary,
+                      aes(timepoint, total_DEGs, color = virus, group = virus)) +
+  geom_line() + geom_point(size = 2) +
+  theme_minimal() +
+  labs(title = "Differentially expressed genes vs mock",
+       x = "Timepoint", y = "Number of DEGs")
+
+print(plot_counts)
+ggsave("04_DEG_counts_by_time.png", plot_counts, width = 8, height = 5)
+```
+
+::: {.callout-caution}
+More DEGs means more genes passed the cutoffs, not necessarily a bigger
+biological effect.
+:::
+
+
+# Part 8: Question 1 - is H7N9 similar to or different from other viruses?
+
+We look at the 24h time point. Four comparisons matter here.
+
+```{r}
+#| label: part8-comparisons
+
+comparisons_24h <- c("H7N9_vs_mock_24h",    # what H7N9 changes compared to no virus
+                     "H7N9_vs_H7N7_24h",    # H7N9 directly vs each other virus
+                     "H7N9_vs_H3N2_24h",
+                     "H7N9_vs_VN1203_24h")
+
+# FEW DEGs in "H7N9 vs other virus" = the two viruses behave SIMILARLY.
+# MANY DEGs = they behave DIFFERENTLY.
+knitr::kable(summary_table[summary_table$comparison %in% comparisons_24h, ],
+             caption = "DEG counts at 24h")
+```
+
+Reminder: positive logFC = higher in H7N9; negative logFC = lower in H7N9.
+
+## Volcano plot: H7N9 vs mock at 24h
+
+Each dot is a gene. Far left/right = big change; high up = strong evidence.
+
+```{r}
+#| label: part8-volcano
+#| fig-width: 8
+#| fig-height: 6
+
+volcano <- results[["H7N9_vs_mock_24h"]]
+
+# Label each gene as higher, lower, or not a DEG (used for colouring).
+volcano$status <- "Not DEG"
+volcano$status[volcano$adj.P.Val < padj_cutoff & volcano$logFC >  logfc_cutoff] <- "Higher in H7N9"
+volcano$status[volcano$adj.P.Val < padj_cutoff & volcano$logFC < -logfc_cutoff] <- "Lower in H7N9"
+
+# -log10 turns small p-values into big numbers (higher = stronger evidence).
+# pmax() avoids taking the log of exactly zero.
+volcano$minus_log10_p <- -log10(pmax(volcano$adj.P.Val, .Machine$double.xmin))
+
+volcano_plot <- ggplot(volcano, aes(logFC, minus_log10_p, color = status)) +
+  geom_point(alpha = 0.5, size = 1) +
+  theme_minimal() +
+  labs(title = "H7N9 vs mock at 24h",
+       x = "Log2 fold change", y = "-log10 adjusted p-value")
+
+print(volcano_plot)
+ggsave("05_H7N9_24h_volcano.png", volcano_plot, width = 8, height = 6)
+```
+
+
+# Part 9: Question 3 - which pathways are dysregulated, and how do they differ?
+
+Pathway enrichment asks: do our DEGs contain more genes from a given biological
+pathway (e.g. "Interferon signalling") than expected by chance? We use the
+Reactome pathway database, again at 24h.
+
+## Step 1-2: Convert gene symbols to Entrez IDs
+
+Reactome uses Entrez ID numbers, but our data uses gene symbols (e.g. "TP53").
+`bitr()` converts between them. Some names (e.g. LOC/XLOC entries) will not
+convert and are dropped. The Reactome test below uses the whole-genome background
+(no custom "universe" list), as in the colleague's analysis.
+
+```{r}
+#| label: part9-convert
+
+all_converted <- clusterProfiler::bitr(rownames(mydata), fromType = "SYMBOL",
+                                       toType = "ENTREZID", OrgDb = org.Hs.eg.db)
+
+cat("Mapped symbols:", length(unique(all_converted$SYMBOL)), "of", nrow(mydata), "\n")
+```
+
+## Step 3: Run Reactome enrichment for each comparison
+
+Run separately for genes that are higher ("up") and lower ("down") in H7N9.
+Dot size = number of genes; colour = significance.
+
+```{r}
+#| label: part9-reactome
+#| fig-width: 12
+#| fig-height: 12
+
+reactome_results <- list()   # results are kept inside R (no CSV files)
+
+for (comparison in comparisons_24h) {
+  reactome_results[[comparison]] <- list()
+
+  # Split this comparison's DEGs into "up" and "down" gene symbols.
+  x <- results[[comparison]]
+  up_symbols   <- x$gene[x$adj.P.Val < padj_cutoff & x$logFC >  logfc_cutoff]
+  down_symbols <- x$gene[x$adj.P.Val < padj_cutoff & x$logFC < -logfc_cutoff]
+
+  for (direction in c("up", "down")) {
+    # Choose the up or down gene list.
+    selected_symbols <- if (direction == "up") up_symbols else down_symbols
+
+    # Convert those symbols to Entrez IDs using our conversion table.
+    selected_entrez <- unique(all_converted$ENTREZID[all_converted$SYMBOL %in% selected_symbols])
+
+    # If no genes are left, skip to the next direction.
+    if (length(selected_entrez) == 0) {
+      cat("No mapped genes for", comparison, direction, "\n")
+      next
+    }
+
+    # The actual enrichment test.
+    pathway_result <- ReactomePA::enrichPathway(
+      gene          = selected_entrez,     # our DEGs
+      # No 'universe' argument: Reactome's whole-genome annotation is used as the
+      # background (the same as the colleague's analysis).
+      organism      = "human",
+      pvalueCutoff  = 0.05,                # keep significant pathways only
+      pAdjustMethod = "BH",                # correct for testing many pathways
+      readable      = TRUE                 # show gene symbols, not ID numbers
+    )
+
+    # Store the result as a normal table inside our list.
+    pathway_table <- as.data.frame(pathway_result)
+    reactome_results[[comparison]][[direction]] <- pathway_table
+
+    # If any pathways were found, draw a dot plot of the top 15 and save it.
+    if (nrow(pathway_table) > 0) {
+
+      # Clean title without underscores ("H7N9_vs_mock_24h" -> "H7N9 vs mock 24h").
+      clean_comparison <- gsub("_", " ", comparison)
+      clean_direction  <- if (direction == "up") "upregulated" else "downregulated"
+
+      # label_format = 40 wraps long pathway names onto a new line after about
+      # 40 characters, so they do not run off the figure.
+      # dotplot_style (defined in Part 2) adds the anti-overlap settings: room
+      # around the dots, smaller names with extra line spacing, and a gap
+      # between the names and the dots.
+      p_reactome <- enrichplot::dotplot(pathway_result, showCategory = 15,
+                                        label_format = 40) +
+        ggtitle(paste(clean_comparison, "-", clean_direction, "genes")) +
+        dotplot_style
+      print(p_reactome)
+
+      # The saved figure is wide and tall enough for wrapped names (height = 12).
+      ggsave(paste0("Reactome_", comparison, "_", direction, ".png"),
+             p_reactome, width = 12, height = 12)
+    }
+  }
+}
+```
+
+
+# Part 10: Targeted GSEA of ER, Golgi and lysosome at 24h
+
+Question: are genes belonging to a given organelle shifted towards the top
+(higher in the first group) or bottom (lower) of the ranked gene list?
+
+Unlike Part 9, GSEA uses **all** genes, ranked by the t-statistic from
+Part 6, so no arbitrary cutoff is needed. Two versions are run, each with
+the same three-panel figure:
+
+- **(A)** standard (weighted) GSEA via `clusterProfiler::GSEA`
+- **(B)** unweighted GSEA via `fgsea` (every gene counts equally, `gseaParam = 0`)
+
+The three-panel figure shows, from top to bottom:
+
+1. **Top:** overlaid running enrichment scores for ER, Golgi and lysosome
+2. **Middle:** coloured vertical bars marking where each organelle's genes sit in the ranked list
+3. **Bottom:** the ranked metric (t-statistic) as a grey shaded area
+
+## 10.1 Settings
+
+```{r}
+#| label: part10-settings
+
+# GO Cellular Component IDs for each organelle (order = order shown in plots).
+organelle_GO <- c(
+  "ER"       = "GO:0005783",
+  "Golgi"    = "GO:0005794",
+  "Lysosome" = "GO:0005764"
+)
+
+# One colour per organelle, used identically in all three panels.
+organelle_colors <- c(
+  "ER"       = "darkorange",
+  "Golgi"    = "steelblue",
+  "Lysosome" = "purple"
+)
+
+# The four 24h comparisons to analyse.
+organelle_comparisons <- c(
+  "H7N9_vs_mock_24h",
+  "H7N9_vs_H7N7_24h",
+  "H7N9_vs_H3N2_24h",
+  "H7N9_vs_VN1203_24h"
+)
+```
+
+## 10.2 Build the organelle gene sets from the GO database
+
+For each organelle we ask `org.Hs.eg.db` for all gene symbols annotated to the
+GO term. `keytype = "GOALL"` also includes genes annotated to any child term
+(e.g. a sub-compartment of the Golgi), not only to the exact term.
+
+```{r}
+#| label: part10-gene-sets
+
+organelle_gene_sets <- data.frame()   # two columns: term, gene
+
+for (organelle in names(organelle_GO)) {
+
+  # Look up all gene symbols linked to this GO ID.
+  genes <- AnnotationDbi::select(
+    org.Hs.eg.db,
+    keys    = organelle_GO[[organelle]],
+    columns = "SYMBOL",
+    keytype = "GOALL"
+  )
+
+  # Keep each symbol once and drop missing values.
+  genes <- unique(na.omit(genes$SYMBOL))
+
+  # Add this organelle's genes to the combined table.
+  organelle_gene_sets <- rbind(
+    organelle_gene_sets,
+    data.frame(term = organelle, gene = genes)
+  )
+}
+
+# Remove any duplicate rows, then check how many genes each organelle has.
+organelle_gene_sets <- unique(organelle_gene_sets)
+print(table(organelle_gene_sets$term))
+
+# Same gene sets as a named list (organelle -> vector of symbols), which fgsea
+# and our plotting function need. factor(levels = ...) keeps the order
+# ER, Golgi, Lysosome.
+organelle_pathways <- split(
+  organelle_gene_sets$gene,
+  factor(organelle_gene_sets$term, levels = names(organelle_GO))
+)
+```
+
+## 10.3 Helper: ranked gene list
+
+GSEA needs a **named numeric vector**: values = t-statistics, names =
+gene symbols, sorted from highest to lowest.
+
+```{r}
+#| label: part10-ranked-list
+
+get_ranked_list <- function(comparison) {
+  x <- results[[comparison]]          # limma results table from Part 6
+
+  gene_list <- x$t                    # t-statistic of every gene (from Part 6)
+  names(gene_list) <- x$gene          # attach the gene symbols
+
+  gene_list <- gene_list[is.finite(gene_list)]   # drop NA / Inf values
+  sort(gene_list, decreasing = TRUE)             # highest t first
+}
+```
+
+## 10.4 Helper: running enrichment score
+
+Walk down the ranked list one gene at a time. If the gene is in the set, the
+score goes **up**; if not, it goes **down**. The step sizes are chosen so the
+score ends at 0. The highest (or lowest, if negative) point is the enrichment
+score.
+
+- `weight = 1`: standard GSEA (hits with larger |t| make bigger steps up)
+- `weight = 0`: unweighted GSEA (every hit makes the same step up)
+
+```{r}
+#| label: part10-running-es
+
+running_enrichment <- function(ranked_stats, gene_set, weight = 1) {
+
+  hits     <- names(ranked_stats) %in% gene_set   # TRUE where the gene is in the set
+  n_hits   <- sum(hits)                           # genes of the set found in our data
+  n_misses <- sum(!hits)                          # all other genes
+
+  # A set with no hits (or no misses) has no meaningful curve, so skip it.
+  if (n_hits == 0 || n_misses == 0) return(NULL)
+
+  # Size of the step for every gene if it were a hit.
+  hit_weights <- abs(ranked_stats)^weight
+
+  # Step UP for hits: their weight divided by the total weight of all hits.
+  step_up   <- ifelse(hits, hit_weights / sum(hit_weights[hits]), 0)
+  # Step DOWN for misses: equal small steps.
+  step_down <- ifelse(hits, 0, 1 / n_misses)
+
+  list(
+    es            = c(0, cumsum(step_up - step_down)),  # starts at 0 before gene 1
+    hit_positions = which(hits)                         # ranks of the set's genes
+  )
+}
+```
+
+## 10.5 Helper: three-panel GSEA figure
+
+Arguments:
+
+- `ranked_stats`: named, sorted vector from `get_ranked_list()`
+- `pathways`: named list of gene sets
+- `colors`: named colour vector
+- `weight`: 1 = weighted, 0 = unweighted running score
+- `stats_table`: data frame with columns `pathway`, `NES`, `padj` (shown in legend)
+- `title`: figure title
+
+```{r}
+#| label: part10-plot-function
+
+plot_gsea_three_panel <- function(ranked_stats, pathways, colors, weight,
+                                  stats_table, title) {
+
+  n_genes <- length(ranked_stats)
+  sets    <- names(pathways)
+
+  # ---- Data for the top and middle panels ------------------------------------
+  es_df  <- data.frame()   # running score for every organelle (top panel)
+  hit_df <- data.frame()   # position of every organelle gene (middle panel)
+
+  for (i in seq_along(sets)) {
+    organelle <- sets[i]
+    res <- running_enrichment(ranked_stats, pathways[[organelle]], weight)
+
+    # Warn (rather than silently dropping the organelle) if it cannot be drawn.
+    if (is.null(res)) {
+      warning("No usable genes for ", organelle, " in ", title)
+      next
+    }
+
+    # Top panel: rank 0 (start) to N, with the running score at each rank.
+    es_df <- rbind(es_df, data.frame(
+      rank = 0:n_genes, ES = res$es, organelle = organelle
+    ))
+
+    # Middle panel: one vertical bar per gene in the set.
+    # "row" sets the vertical position: ER on top, then Golgi, then Lysosome.
+    hit_df <- rbind(hit_df, data.frame(
+      rank = res$hit_positions, organelle = organelle,
+      row  = length(sets) - i + 1
+    ))
+  }
+
+  # Keep the legend/colour order fixed (ER, Golgi, Lysosome).
+  es_df$organelle  <- factor(es_df$organelle,  levels = sets)
+  hit_df$organelle <- factor(hit_df$organelle, levels = sets)
+
+  # ---- Legend labels: organelle name + NES and FDR ---------------------------
+  legend_labels <- setNames(sets, sets)   # default = just the name
+  for (organelle in sets) {
+    row_i <- which(stats_table$pathway == organelle)
+    if (length(row_i) == 1) {
+      legend_labels[organelle] <- sprintf("%s (NES %.2f, FDR %.3g)", organelle,
+                                          stats_table$NES[row_i],
+                                          stats_table$padj[row_i])
+    }
+  }
+
+  # All three panels share the same x-axis range so they line up exactly.
+  x_scale <- scale_x_continuous(limits = c(0, n_genes), expand = c(0, 0))
+
+  # Hide the x-axis on the top two panels (only the bottom one shows it).
+  hide_x <- theme(axis.title.x = element_blank(), axis.text.x = element_blank(),
+                  axis.ticks.x = element_blank(), axis.line.x = element_blank())
+
+  # ---- TOP PANEL: overlaid running enrichment scores -------------------------
+  p_top <- ggplot(es_df, aes(rank, ES, colour = organelle)) +
+    geom_hline(yintercept = 0, linetype = "dashed", colour = "grey40") +
+    geom_line(linewidth = 0.9) +
+    scale_colour_manual(values = colors, labels = legend_labels, name = "Organelle") +
+    x_scale +
+    labs(title = title, y = "Running enrichment score") +
+    theme_classic(base_size = 12) +
+    hide_x
+
+  # ---- MIDDLE PANEL: coloured bars at each organelle gene's position ---------
+  p_mid <- ggplot(hit_df, aes(x = rank, xend = rank,
+                              y = row - 0.4, yend = row + 0.4,
+                              colour = organelle)) +
+    geom_segment(linewidth = 0.15) +
+    scale_colour_manual(values = colors, guide = "none") +
+    scale_y_continuous(
+      breaks = length(sets) - seq_along(sets) + 1,   # one tick per row...
+      labels = sets,                                 # ...labelled with the organelle
+      limits = c(0.5, length(sets) + 0.5), expand = c(0, 0)
+    ) +
+    x_scale +
+    labs(y = NULL) +
+    theme_classic(base_size = 12) +
+    hide_x
+
+  # ---- BOTTOM PANEL: ranked t-statistic as grey shaded area ------------------
+  metric_df <- data.frame(rank = seq_len(n_genes), metric = as.numeric(ranked_stats))
+
+  p_bottom <- ggplot(metric_df, aes(rank, metric)) +
+    geom_ribbon(aes(ymin = 0, ymax = metric), fill = "grey70", colour = NA) +
+    geom_hline(yintercept = 0, colour = "grey30", linewidth = 0.3) +
+    x_scale +
+    labs(x = "Rank in ordered gene list (high t = higher in first group)",
+         y = "t-statistic") +
+    theme_classic(base_size = 12)
+
+  # ---- Stack the three panels (top gets the most height) ---------------------
+  p_top / p_mid / p_bottom + plot_layout(heights = c(3, 1, 1.5))
+}
+```
+
+## 10.6 (A) Standard (weighted) GSEA with clusterProfiler
+
+`pvalueCutoff = 1` keeps **all** gene sets in the output, even non-significant
+ones, so none of the three organelles can be dropped from the table or plot.
+
+```{r}
+#| label: part10-gsea-weighted
+#| fig-width: 10
+#| fig-height: 8
+
+organelle_GSEA <- list()   # stores the clusterProfiler results
+set.seed(123)              # makes the permutation p-values reproducible
+
+for (comparison in organelle_comparisons) {
+
+  # Ranked list of all genes for this comparison.
+  gene_list <- get_ranked_list(comparison)
+
+  # Run GSEA on the three organelle gene sets.
+  gsea_result <- clusterProfiler::GSEA(
+    geneList      = gene_list,
+    TERM2GENE     = organelle_gene_sets,
+    minGSSize     = 10,
+    maxGSSize     = length(gene_list),
+    pvalueCutoff  = 1,
+    pAdjustMethod = "BH",
+    verbose       = FALSE
+  )
+
+  organelle_GSEA[[comparison]] <- gsea_result
+  cat("\n", comparison, "\n")
+  print(as.data.frame(gsea_result))
+
+  # Reshape the stats into the format the plotting function expects.
+  gsea_df <- as.data.frame(gsea_result)
+  stats_table <- data.frame(pathway = gsea_df$ID,
+                            NES     = gsea_df$NES,
+                            padj    = gsea_df$p.adjust)
+
+  # Three-panel figure containing ER, Golgi and Lysosome.
+  p_gsea <- plot_gsea_three_panel(
+    ranked_stats = gene_list,
+    pathways     = organelle_pathways,
+    colors       = organelle_colors,
+    weight       = 1,                                   # standard weighted GSEA
+    stats_table  = stats_table,
+    title        = paste(gsub("_", " ", comparison), "- weighted GSEA")
+  )
+  print(p_gsea)
+
+  ggsave(paste0("GSEA_Combined_Organelles_", comparison, ".png"),
+         p_gsea, width = 10, height = 8, dpi = 300)
+}
+```
+
+## 10.7 (B) Unweighted GSEA with fgsea
+
+`gseaParam = 0` makes every gene count equally (no weighting by |t|).
+
+```{r}
+#| label: part10-gsea-unweighted
+#| fig-width: 10
+#| fig-height: 8
+
+organelle_GSEA_unweighted <- list()
+
+for (comparison in organelle_comparisons) {
+
+  gene_list <- get_ranked_list(comparison)
+
+  set.seed(123)   # reproducible permutation p-values
+
+  fgsea_result <- fgsea::fgsea(
+    pathways  = organelle_pathways,
+    stats     = gene_list,
+    minSize   = 10,
+    maxSize   = length(gene_list),
+    gseaParam = 0,            # 0 = unweighted
+    scoreType = "std"         # score both positive and negative enrichment
+  )
+
+  organelle_GSEA_unweighted[[comparison]] <- fgsea_result
+  cat("\n", comparison, "(unweighted)\n")
+  print(fgsea_result)
+
+  # Reshape the stats into the format the plotting function expects.
+  stats_table <- data.frame(pathway = fgsea_result$pathway,
+                            NES     = fgsea_result$NES,
+                            padj    = fgsea_result$padj)
+
+  p_gsea_unw <- plot_gsea_three_panel(
+    ranked_stats = gene_list,
+    pathways     = organelle_pathways,
+    colors       = organelle_colors,
+    weight       = 0,                                   # unweighted running score
+    stats_table  = stats_table,
+    title        = paste(gsub("_", " ", comparison), "- unweighted GSEA")
+  )
+  print(p_gsea_unw)
+
+  ggsave(paste0("GSEA_Unweighted_", comparison, ".png"),
+         p_gsea_unw, width = 10, height = 8, dpi = 300)
+}
+```
+
+
+# Part 11: Genome-wide GSEA (all genes) at 24h
+
+Here GSEA is run on **all genes** (not only the organelle gene sets of Part 10),
+using Reactome pathways, for two groups of comparisons at 24h:
+
+- **(a)** every virus vs mock: H7N9, H7N7, H3N2 and VN1203 vs mock
+- **(b)** every other virus vs H7N9: H7N7, H3N2 and VN1203 vs H7N9
+
+Genes are ranked by the t-statistic from Part 6, so no DEG cutoff is needed.
+
+::: {.callout-note}
+## How to read the results
+NES = normalised enrichment score.
+
+- **NES > 0 ("activated")**: pathway genes are *higher* in the first-named group
+- **NES < 0 ("suppressed")**: pathway genes are *lower* in the first-named group
+
+For example, in "H7N7 vs H7N9", NES > 0 means the pathway is higher in H7N7
+than in H7N9.
+:::
+
+## 11.1 Which comparisons to run
+
+Part 6 only built "H7N9 vs other virus" contrasts (H7N9 minus other virus).
+"Other virus vs H7N9" is the same comparison with the sign reversed (t becomes
+-t), so we reuse the existing results and set `flip = TRUE`.
+
+```{r}
+#| label: part11-comparisons
+
+other_viruses <- setdiff(viruses, "H7N9")   # H7N7, H3N2, VN1203
+
+gsea_all_comparisons <- data.frame(
+  # Name shown in titles and file names
+  name   = c(paste0(viruses, "_vs_mock_24h"),
+             paste0(other_viruses, "_vs_H7N9_24h")),
+  # Name of the matching results table made in Part 6
+  source = c(paste0(viruses, "_vs_mock_24h"),
+             paste0("H7N9_vs_", other_viruses, "_24h")),
+  # TRUE = reverse the direction of the comparison
+  flip   = c(rep(FALSE, length(viruses)), rep(TRUE, length(other_viruses))),
+  stringsAsFactors = FALSE
+)
+
+knitr::kable(gsea_all_comparisons, caption = "Comparisons for genome-wide GSEA")
+```
+
+## 11.2 Helper: ranked list of all genes, named by Entrez ID
+
+Reactome needs Entrez IDs, so we convert the gene symbols using the table
+(`all_converted`) made in Part 9. If several symbols map to one Entrez ID, we
+keep the one with the largest |t| so every ID appears only once.
+
+```{r}
+#| label: part11-ranked-list
+
+get_ranked_entrez <- function(source, flip = FALSE) {
+
+  x <- results[[source]]                        # limma results from Part 6
+
+  stats_df <- data.frame(SYMBOL = x$gene, t = x$t)
+  if (flip) stats_df$t <- -stats_df$t           # reverse comparison direction
+  stats_df <- stats_df[is.finite(stats_df$t), ] # drop NA / Inf values
+
+  # Add the Entrez ID for each symbol (symbols that cannot convert are dropped).
+  stats_df <- merge(stats_df, all_converted, by = "SYMBOL")
+
+  # One row per Entrez ID: keep the row with the largest |t|.
+  stats_df <- stats_df[order(abs(stats_df$t), decreasing = TRUE), ]
+  stats_df <- stats_df[!duplicated(stats_df$ENTREZID), ]
+
+  # Named numeric vector (names = Entrez IDs), sorted highest t first.
+  gene_list <- stats_df$t
+  names(gene_list) <- stats_df$ENTREZID
+  sort(gene_list, decreasing = TRUE)
+}
+```
+
+## 11.3 Run Reactome GSEA for every comparison
+
+`maxGSSize = 500` ignores very large, non-specific pathways. In each dot plot,
+the left panel shows pathways that are *activated* (higher in the first-named
+group) and the right panel shows *suppressed* ones (lower).
+
+```{r}
+#| label: part11-gsea
+#| fig-width: 14
+#| fig-height: 8
+
+reactome_gsea <- list()     # full result tables, one per comparison
+gsea_summary  <- data.frame(comparison = gsea_all_comparisons$name,
+                            genes_ranked = 0, activated = 0, suppressed = 0)
+
+set.seed(123)               # reproducible permutation p-values
+
+for (i in seq_len(nrow(gsea_all_comparisons))) {
+
+  comp_name <- gsea_all_comparisons$name[i]
+
+  # Ranked list of all genes for this comparison (direction handled by 'flip').
+  gene_list <- get_ranked_entrez(gsea_all_comparisons$source[i],
+                                 gsea_all_comparisons$flip[i])
+
+  # Set the seed before each run so every comparison is reproducible
+  # (this version of gsePathway has no 'seed' argument).
+  set.seed(123)
+
+  # The GSEA itself.
+  gsea_res <- ReactomePA::gsePathway(
+    geneList      = gene_list,
+    organism      = "human",
+    minGSSize     = 10,
+    maxGSSize     = 500,
+    pvalueCutoff  = 0.05,      # keep significant pathways only
+    pAdjustMethod = "BH",      # correct for testing many pathways
+    #eps           = 0,         # exact p-values below 1e-10 (avoids a warning)
+    verbose       = FALSE
+  )
+
+  # Show gene symbols instead of Entrez IDs in the results table.
+  gsea_res <- clusterProfiler::setReadable(gsea_res, OrgDb = org.Hs.eg.db, keyType = "ENTREZID")
+
+  # Store the result table inside R.
+  gsea_table <- as.data.frame(gsea_res)
+  reactome_gsea[[comp_name]] <- gsea_table
+
+  # Fill in the summary row for this comparison.
+  gsea_summary$genes_ranked[i] <- length(gene_list)
+  gsea_summary$activated[i]    <- sum(gsea_table$NES > 0)
+  gsea_summary$suppressed[i]   <- sum(gsea_table$NES < 0)
+
+  # Dot plot of the top 10 pathways in each direction.
+  if (nrow(gsea_table) > 0) {
+    p_gsea_all <- enrichplot::dotplot(gsea_res, showCategory = 10,
+                                      split = ".sign", label_format = 40) +
+      # One panel per direction, each with its OWN pathway list. (With a shared
+      # y-axis, both panels would show all ~20 names, mostly blank, and crowd them.)
+      facet_wrap(~ .sign, scales = "free_y") +
+      ggtitle(paste(gsub("_", " ", comp_name), "- Reactome GSEA (all genes)")) +
+      dotplot_style
+    print(p_gsea_all)
+
+    ggsave(paste0("GSEA_AllGenes_Reactome_", comp_name, ".png"),
+           p_gsea_all, width = 14, height = 8, dpi = 300)
+  } else {
+    cat("No significant pathways for", comp_name, "\n")
+  }
+}
+```
+
+## 11.4 Summary: significant pathways per comparison
+
+```{r}
+#| label: part11-summary
+
+knitr::kable(gsea_summary,
+             caption = "Number of significant Reactome pathways (adj. p < 0.05)")
+```
+
+
+# Part 12: Genes exclusively changed in H7N9 at 24h
+
+Question: which genes respond to H7N9 infection but **not** to the other
+viruses? We use the 24h "virus vs mock" comparisons from Part 6 and find genes
+that are DEGs in H7N9 but not in H7N7, H3N2 or VN1203, separately for genes that
+go **up** and genes that go **down**. Those genes are then analysed with the
+same Reactome over-representation test as Part 9.
+
+::: {.callout-note}
+**Why over-representation and not GSEA?** GSEA needs a ranking of *all* genes.
+A list of selected genes has no such ranking, so the Part 9 method is the
+matching one for it.
+:::
+
+## 12.1 Settings and helper
+
+```{r}
+#| label: part12-settings
+
+# Other viruses (everything except H7N9): H7N7, H3N2, VN1203.
+other_viruses <- setdiff(viruses, "H7N9")
+
+# STRICTNESS SWITCH
+#   FALSE = a gene is "exclusive" if it is a DEG in H7N9 vs mock AND is NOT a
+#           DEG (in the same direction) in ANY other virus vs mock.
+#   TRUE  = additionally require that H7N9 differs significantly, in the same
+#           direction, from EACH other virus in the direct "H7N9 vs virus"
+#           comparisons. Stricter, so the gene list is shorter.
+require_direct_difference <- FALSE
+
+# Adjusted-p cutoff for the Reactome test on the exclusive genes. Up = 0.2 and
+# down = 0.05 mirrors the analysis this script is being aligned with. At 0.2 the
+# UPREGULATED pathways are EXPLORATORY (up to 1 in 5 reported pathways may be
+# false positives). Set both to 0.05 for a consistent, stricter analysis.
+exclusive_reactome_pcut <- c(up = 0.2, down = 0.05)
+
+# Helper: gene symbols that are DEGs in one comparison, in one direction.
+get_deg_symbols <- function(comparison, direction) {
+  x <- results[[comparison]]
+  keep <- if (direction == "up") {
+    x$adj.P.Val < padj_cutoff & x$logFC >  logfc_cutoff
+  } else {
+    x$adj.P.Val < padj_cutoff & x$logFC < -logfc_cutoff
+  }
+  x$gene[which(keep)]     # which() ignores any NA
+}
+```
+
+## 12.2 Find the H7N9-exclusive genes
+
+```{r}
+#| label: part12-find
+
+h7n9_exclusive       <- list()        # "up" / "down" vectors of exclusive gene symbols
+h7n9_exclusive_table <- list()        # the same genes with logFC, t and adj. p-value
+exclusive_summary    <- data.frame()  # counts for the summary table
+
+for (direction in c("up", "down")) {
+
+  # DEGs in H7N9 vs mock...
+  h7n9_degs <- get_deg_symbols("H7N9_vs_mock_24h", direction)
+
+  # ...and DEGs (same direction) in ANY of the other viruses vs mock.
+  other_degs <- unique(unlist(lapply(other_viruses, function(v) {
+    get_deg_symbols(paste0(v, "_vs_mock_24h"), direction)
+  })))
+
+  # Exclusive = on H7N9's list but on none of the others.
+  exclusive <- setdiff(h7n9_degs, other_degs)
+
+  # Optional stricter rule: H7N9 must also differ directly from every other virus.
+  if (require_direct_difference) {
+    for (v in other_viruses) {
+      exclusive <- intersect(exclusive,
+                             get_deg_symbols(paste0("H7N9_vs_", v, "_24h"), direction))
+    }
+  }
+
+  # VALIDATION: every exclusive gene is a DEG in H7N9 and in no other virus.
+  stopifnot(all(exclusive %in% h7n9_degs))
+  stopifnot(!any(exclusive %in% other_degs))
+
+  h7n9_exclusive[[direction]] <- exclusive
+
+  # Table of the exclusive genes (from H7N9 vs mock), strongest evidence first.
+  x   <- results[["H7N9_vs_mock_24h"]]
+  tbl <- x[x$gene %in% exclusive, c("gene", "logFC", "t", "adj.P.Val")]
+  h7n9_exclusive_table[[direction]] <- tbl[order(tbl$adj.P.Val), ]
+
+  # Row for the summary table.
+  exclusive_summary <- rbind(exclusive_summary, data.frame(
+    direction               = direction,
+    H7N9_DEGs               = length(h7n9_degs),
+    also_DEG_in_other_virus = length(intersect(h7n9_degs, other_degs)),
+    H7N9_exclusive          = length(exclusive)
+  ))
+}
+
+print(exclusive_summary)
+
+# Peek at the strongest exclusive genes in each direction.
+print(head(h7n9_exclusive_table[["up"]], 10))
+print(head(h7n9_exclusive_table[["down"]], 10))
+```
+
+## 12.3 Sanity check: do the exclusive genes really move only in H7N9?
+
+::: {.callout-caution}
+"Not a DEG" is not the same as "not changed": a gene could just miss the
+cutoffs in another virus. This table checks how much the exclusive genes
+actually move in each virus vs mock. If the definition works, H7N9 should show a
+large median log2 fold change (about +/-1 or more) and the other viruses values
+clearly closer to 0.
+:::
+
+```{r}
+#| label: part12-check
+
+# Median log2 fold change of the exclusive genes in each virus vs mock.
+exclusive_check <- data.frame()
+
+for (direction in c("up", "down")) {
+  for (v in viruses) {
+    x <- results[[paste0(v, "_vs_mock_24h")]]
+    exclusive_check <- rbind(exclusive_check, data.frame(
+      direction    = direction,
+      virus        = v,
+      median_logFC = median(x$logFC[match(h7n9_exclusive[[direction]], x$gene)],
+                            na.rm = TRUE)
+    ))
+  }
+}
+print(exclusive_check)
+```
+
+## 12.4 Reactome enrichment of the exclusive genes
+
+Same enrichment test and background as Part 9.
+
+```{r}
+#| label: part12-reactome
+#| fig-width: 12
+#| fig-height: 12
+
+exclusive_reactome <- list()   # result tables, kept inside R
+
+for (direction in c("up", "down")) {
+
+  symbols <- h7n9_exclusive[[direction]]
+  clean_direction <- if (direction == "up") "upregulated" else "downregulated"
+  cat("Reactome analysis: H7N9-exclusive", clean_direction, "genes\n")
+
+  # Convert symbols to Entrez IDs with the table from Part 9.
+  entrez <- unique(all_converted$ENTREZID[all_converted$SYMBOL %in% symbols])
+  if (length(entrez) == 0) {
+    cat("No mapped genes - skipping.\n")
+    next
+  }
+
+  # Same enrichment test and background as Part 9.
+  pathway_result <- ReactomePA::enrichPathway(
+    gene          = entrez,
+    # No 'universe' argument: Reactome's whole-genome annotation is used as the
+    # background (the same as the colleague's analysis).
+    organism      = "human",
+    pvalueCutoff  = exclusive_reactome_pcut[[direction]],
+    pAdjustMethod = "BH",
+    readable      = TRUE
+  )
+
+  # enrichPathway() returns NULL when none of the genes has an annotation.
+  if (is.null(pathway_result)) {
+    cat("No Reactome annotation for these genes - skipping.\n")
+    next
+  }
+
+  pathway_table <- as.data.frame(pathway_result)
+  exclusive_reactome[[direction]] <- pathway_table
+
+  if (nrow(pathway_table) > 0) {
+    p_excl <- enrichplot::dotplot(pathway_result, showCategory = 15,
+                                  label_format = 40) +
+      ggtitle(paste("H7N9-exclusive", clean_direction, "genes at 24h"),
+              subtitle = paste("Reactome, adjusted p <", exclusive_reactome_pcut[[direction]])) +
+      dotplot_style
+    print(p_excl)
+
+    ggsave(paste0("Reactome_H7N9_exclusive_", direction, ".png"),
+           p_excl, width = 12, height = 12)
+  } else {
+    cat("No significant pathways for H7N9-exclusive", clean_direction, "genes.\n")
+  }
+}
+```
+
+
+## 12.5 Export the gene lists for web tools
+
+Plain text files (one gene per line) that can be pasted into web tools such as
+EnrichR, the Reactome website or the STRING website.
+
+```{r}
+#| label: part12-export
+
+# Folder for the exported files (created if it does not exist yet).
+output_dir <- "processed_data"
+if (!dir.exists(output_dir)) dir.create(output_dir, recursive = TRUE)
+
+# One gene symbol per line, no header and no quotes: the format that web tools
+# (EnrichR, the Reactome website, the STRING website) accept when pasted or uploaded.
+write.table(h7n9_exclusive$up,
+            file = file.path(output_dir, "H7N9_exclusive_UP.txt"),
+            row.names = FALSE, col.names = FALSE, quote = FALSE)
+write.table(h7n9_exclusive$down,
+            file = file.path(output_dir, "H7N9_exclusive_DOWN.txt"),
+            row.names = FALSE, col.names = FALSE, quote = FALSE)
+```
+
+## 12.6 EnrichR enrichment (GO and KEGG)
+
+Needs an internet connection. The database names include a year (for example
+`GO_Biological_Process_2023`), so the chunk first checks that each one still
+exists on the EnrichR server.
+
+
+```{r}
+#| label: part12-enrichr
+#| fig-width: 11
+#| fig-height: 7
+# Reference databases, chosen to capture different levels of biology:
+#   GO Biological Process : overall systemic responses (e.g. immune response, cell death)
+#   GO Molecular Function : specific biochemical activities of the proteins
+#   GO Cellular Component : where in the cell the proteins sit
+#   KEGG                  : well-established signalling and metabolic pathways
+dbs <- c("GO_Biological_Process_2023",
+         "GO_Molecular_Function_2023",
+         "GO_Cellular_Component_2023",
+         "KEGG_2021_Human")
+
+# VALIDATION: EnrichR updates its libraries from time to time. Check that each
+# name still exists, and drop (with a warning) any that does not.
+available_dbs <- enrichR::listEnrichrDbs()$libraryName
+missing_dbs   <- setdiff(dbs, available_dbs)
+if (length(missing_dbs) > 0) {
+  warning("These EnrichR databases were not found and are skipped: ",
+          paste(missing_dbs, collapse = ", "),
+          ". Use enrichR::listEnrichrDbs() to find the current names.")
+  dbs <- intersect(dbs, available_dbs)
+}
+
+# Query the EnrichR web service for the exclusive genes (up and down separately).
+# This tests which terms are over-represented compared to chance.
+enrichr_results <- list()
+
+for (direction in c("up", "down")) {
+  genes <- h7n9_exclusive[[direction]]
+
+  if (length(genes) < 5) {
+    cat("H7N9-exclusive", direction, "genes: only", length(genes), "- skipping EnrichR.\n")
+    next
+  }
+
+  enrichr_results[[direction]] <- enrichR::enrichr(genes, dbs)
+}
+
+# Number of significant terms (adjusted p < 0.05) per direction and database.
+enrichr_summary <- data.frame()
+for (direction in names(enrichr_results)) {
+  for (db in names(enrichr_results[[direction]])) {
+    tbl <- enrichr_results[[direction]][[db]]
+    enrichr_summary <- rbind(enrichr_summary, data.frame(
+      direction = direction,
+      database  = db,
+      significant_terms = sum(tbl$Adjusted.P.value < 0.05, na.rm = TRUE)
+    ))
+  }
+}
+print(enrichr_summary)
+
+# Bar charts for GO Biological Process and GO Cellular Component, for both
+# directions. NOTE: the chart shows the top 15 terms by p-value even when none
+# are significant, so check the table above before interpreting a plot.
+plot_dbs <- c("GO_Biological_Process_2023", "GO_Cellular_Component_2023")
+
+for (direction in names(enrichr_results)) {
+  clean_direction <- if (direction == "up") "Upregulated" else "Downregulated"
+
+  for (db in intersect(plot_dbs, names(enrichr_results[[direction]]))) {
+    tbl <- enrichr_results[[direction]][[db]]
+    if (is.null(tbl) || nrow(tbl) == 0) next
+
+    clean_db <- gsub("_", " ", sub("_2023$", "", db))   # "GO Cellular Component"
+
+    # Top 15 terms by p-value, most significant first.
+    top_terms <- head(tbl[order(tbl$P.value), ], 15)
+
+    # Bar length = number of your genes in the term. EnrichR's "Overlap" column
+    # looks like "12/250" (12 of your genes, 250 genes in the term).
+    top_terms$Count <- as.numeric(sub("/.*", "", top_terms$Overlap))
+
+    # Label text: drop the GO ID at the end, e.g. "... (GO:0006955)", and wrap
+    # very long names onto a second line.
+    term_names <- sub(" \\(GO:[0-9]+\\)$", "", top_terms$Term)
+    top_terms$label <- vapply(term_names, function(x) {
+      paste(strwrap(x, width = 55), collapse = "\n")
+    }, character(1), USE.NAMES = FALSE)
+
+    # Vertical position of each bar: most significant at the top.
+    top_terms$position <- rev(seq_len(nrow(top_terms)))
+
+    # The term names are written INSIDE the bars (at the left end), so there is
+    # no y-axis text. Black text on light bars stays readable even when a long
+    # name runs past the end of a short bar.
+    p_enrichr <- ggplot(top_terms, aes(x = Count, y = position, fill = P.value)) +
+      geom_col(orientation = "y", width = 0.85) +
+      geom_text(aes(x = 0, label = label), hjust = 0, nudge_x = 0.15,
+                size = 3, lineheight = 0.85, colour = "black") +
+      scale_fill_gradient(low = "#FDAE61", high = "#FFF7BC", name = "P-value") +
+      scale_x_continuous(expand = expansion(mult = c(0, 0.15))) +
+      scale_y_continuous(breaks = NULL) +
+      coord_cartesian(clip = "off") +
+      labs(title = paste0(clean_db, ": ", clean_direction, " exclusively in H7N9"),
+           x = "Number of genes in term", y = NULL) +
+      theme_minimal() +
+      theme(panel.grid.major.y = element_blank(),
+            panel.grid.minor   = element_blank(),
+            plot.margin        = margin(10, 20, 10, 10))
+    print(p_enrichr)
+
+    ggsave(paste0("EnrichR_", gsub(" ", "_", clean_db), "_H7N9_exclusive_", direction, ".png"),
+           p_enrichr, width = 11, height = 8, dpi = 300)
+  }
+}
+```
+
+
+# Part 13: STRING-db protein-protein interaction analysis
+
+STRING is a database of known and predicted protein-protein interactions. We use
+it on the H7N9-exclusive genes from Part 12 to ask:
+
+- do these genes encode proteins that interact with each other?
+- which functional terms are over-represented among them?
+- which proteins are the most connected ("hubs")?
+
+::: {.callout-note}
+**Requirements:** an internet connection. The first run downloads STRING files
+into a `string_cache` folder, which can take a few minutes.
+:::
+
+## 13.1 Connect to STRING
+
+```{r}
+#| label: part13-setup
+
+string_score    <- 400   # minimum STRING combined score (0-1000):
+                        #   400 = medium, 700 = high, 900 = highest confidence
+n_network_genes <- 100  # most genes drawn per network picture (more = unreadable)
+
+dir.create("string_cache", showWarnings = FALSE)   # folder where STRING files are cached
+
+# Connect to STRING for human (species 9606). "full" network = both physical
+# and functional associations. If your STRINGdb package is newer you may be able
+# to use version = "12.5"; "12.0" works in current and older versions.
+string_db <- STRINGdb$new(
+  version         = "12.0",
+  species         = 9606,
+  score_threshold = string_score,
+  network_type    = "full",
+  input_directory = "string_cache"
+)
+```
+
+## 13.2 Map all tested genes to STRING and set them as the background
+
+```{r}
+#| label: part13-background
+
+# Map every gene we tested to a STRING protein ID.
+background_df     <- data.frame(gene = rownames(mydata))
+background_mapped <- string_db$map(background_df, "gene", removeUnmappedRows = TRUE)
+
+# VALIDATION: how many of our genes could be mapped?
+cat("Background genes mapped to STRING:",
+    length(unique(background_mapped$gene)), "of", nrow(mydata), "\n")
+
+# Use these proteins as the enrichment background (instead of the whole genome).
+string_db$set_background(unique(background_mapped$STRING_id))
+```
+
+## 13.3 Map the H7N9-exclusive genes to STRING IDs
+
+```{r}
+#| label: part13-map
+
+string_mapped <- list()   # "up" / "down" -> table of gene symbol + STRING ID
+
+for (direction in c("up", "down")) {
+
+  genes <- h7n9_exclusive[[direction]]
+
+  # Too few genes make a network and an enrichment meaningless.
+  if (length(genes) < 5) {
+    cat("H7N9-exclusive", direction, "genes: only", length(genes), "- skipping.\n")
+    next
+  }
+
+  mapped <- string_db$map(data.frame(gene = genes), "gene", removeUnmappedRows = TRUE)
+  string_mapped[[direction]] <- mapped
+
+  # VALIDATION: report how many genes were mapped.
+  cat("H7N9-exclusive", direction, "genes mapped to STRING:",
+      length(unique(mapped$gene)), "of", length(genes), "\n")
+}
+```
+
+## 13.4 Network pictures
+
+Only the strongest genes (lowest adjusted p-value) are drawn, because larger
+networks become unreadable.
+
+```{r}
+#| label: part13-network
+#| fig-width: 10
+#| fig-height: 10
+
+for (direction in names(string_mapped)) {
+
+  mapped <- string_mapped[[direction]]
+
+  # Strongest genes first (the table is sorted by adjusted p-value).
+  top_genes <- head(h7n9_exclusive_table[[direction]]$gene, n_network_genes)
+  top_ids   <- unique(mapped$STRING_id[mapped$gene %in% top_genes])
+  if (length(top_ids) < 2) next
+
+  # Draw the network on screen (nodes = proteins, lines = interactions)...
+  string_db$plot_network(top_ids)
+
+  # ...and save the same picture as a PNG file.
+  png(paste0("STRING_network_H7N9_exclusive_", direction, ".png"),
+      width = 2400, height = 2400, res = 300)
+  string_db$plot_network(top_ids)
+  invisible(dev.off())
+}
+```
+
+## 13.5 Functional enrichment from STRING
+
+```{r}
+#| label: part13-enrichment
+#| fig-width: 11
+#| fig-height: 8
+
+string_results <- list()   # enrichment tables and hub tables, kept inside R
+
+for (direction in names(string_mapped)) {
+
+  clean_direction <- if (direction == "up") "upregulated" else "downregulated"
+  ids <- unique(string_mapped[[direction]]$STRING_id)
+
+  # Ask STRING which pathways / processes / terms are over-represented.
+  enrichment <- string_db$get_enrichment(ids)
+
+  # VALIDATION: make sure STRING returned the columns we need.
+  needed <- c("category", "description", "fdr")
+  if (!all(needed %in% names(enrichment))) {
+    cat("Unexpected columns from STRING:", names(enrichment), "\n")
+    next
+  }
+
+  # Keep significant terms only (FDR < 0.05), best first.
+  enrichment <- enrichment[enrichment$fdr < 0.05, ]
+  enrichment <- enrichment[order(enrichment$fdr), ]
+  string_results[[direction]] <- list(enrichment = enrichment)
+
+  cat("STRING enrichment, H7N9-exclusive", clean_direction, "genes:",
+      nrow(enrichment), "significant terms\n")
+  if (nrow(enrichment) == 0) next
+
+  # Bar chart of the 15 most significant terms, coloured by category.
+  # label_wrap(45) wraps long names so they do not run into the bars.
+  top_terms <- head(enrichment, 15)
+
+  p_string <- ggplot(top_terms,
+                     aes(x = -log10(fdr),
+                         y = reorder(description, -fdr),
+                         fill = category)) +
+    geom_col() +
+    scale_y_discrete(labels = scales::label_wrap(45)) +
+    scale_x_continuous(expand = expansion(mult = c(0, 0.08))) +
+    theme_minimal(base_size = 11) +
+    theme(axis.text.y = element_text(size = 9, lineheight = 0.85),
+          plot.margin = margin(10, 20, 10, 10)) +
+    labs(title = paste("STRING enrichment: H7N9-exclusive", clean_direction, "genes"),
+         x = "-log10 FDR", y = NULL, fill = "Category")
+  print(p_string)
+
+  ggsave(paste0("STRING_enrichment_H7N9_exclusive_", direction, ".png"),
+         p_string, width = 11, height = 8, dpi = 300)
+}
+```
+
+## 13.6 Interaction counts, hub proteins and a network control
+
+```{r}
+#| label: part13-hubs
+
+for (direction in names(string_mapped)) {
+
+  mapped <- string_mapped[[direction]]
+  ids    <- unique(mapped$STRING_id)
+  cat("\nH7N9-exclusive", direction, "genes\n")
+
+  # All interactions among these proteins at or above the score threshold.
+  interactions <- string_db$get_interactions(ids)
+  interactions <- interactions[interactions$combined_score >= string_score, ]
+
+  # STRING lists each pair in both directions, so keep each pair only once and
+  # drop self-links.
+  pair  <- paste(pmin(interactions$from, interactions$to),
+                 pmax(interactions$from, interactions$to))
+  edges <- interactions[!duplicated(pair) & interactions$from != interactions$to, ]
+  cat("Interactions among these genes:", nrow(edges), "\n")
+
+  # Hubs = proteins with the most connections inside this gene set.
+  degree <- sort(table(c(edges$from, edges$to)), decreasing = TRUE)
+  hubs   <- data.frame(STRING_id   = names(degree),
+                       connections = as.integer(degree))
+  hubs$gene <- mapped$gene[match(hubs$STRING_id, mapped$STRING_id)]
+  print(head(hubs[, c("gene", "connections")], 10))
+
+  # CONTROL: does this network have MORE interactions than expected for random
+  # proteins of similar connectivity? (STRING's PPI enrichment p-value.) If this
+  # is not significant, the genes are no more connected than chance.
+  ppi_enrichment <- tryCatch(string_db$get_ppi_enrichment(ids),
+                             error = function(e) NULL)
+  if (!is.null(ppi_enrichment)) {
+    cat("STRING PPI enrichment p-value:", ppi_enrichment$enrichment, "\n")
+  } else {
+    cat("PPI enrichment p-value not available in this STRINGdb version.\n")
+  }
+
+  string_results[[direction]]$hubs  <- hubs
+  string_results[[direction]]$edges <- edges
+}
+```
+
+
+# Session information
+
+```{r}
+#| label: session-info
+
+sessionInfo()
+```
