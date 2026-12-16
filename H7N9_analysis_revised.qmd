@@ -17,6 +17,14 @@ execute:
   warning: false
   message: false
 ---
+##NOTES ON WHICH PARTS TO USE:
+# 1-6: use if you need libraries, packages, limma model, DEG calculations
+# part 9: steps 1 + 2 (skip part 3 - it is in Axel's part) (lines 570 - 679)
+# part 10: all (GSEA curves) (lines 755 - 1071)
+# part 11: SKIP - all in axel's part
+# part 12: 	H7N9-exclusive enrichment (lines 1224 - 1609)
+
+
 
 # Overview
 
